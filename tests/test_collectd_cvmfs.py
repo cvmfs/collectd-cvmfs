@@ -191,3 +191,84 @@ def test_read_mounttime_failed(collectd_cvmfs, repos, attributes, memory, mountt
                 probe_instance.read(probe_config)
                 if mounttime:
                     val_mock.return_value.dispatch.assert_any_call(type='mountok', values=[0], interval=probe_config.interval)
+
+
+MOCK_PROC_MOUNTS = (
+    "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+    "systemd-1 /cvmfs autofs rw,relatime,fd=29 0 0\n"
+    "cvmfs2 /cvmfs/atlas.cern.ch fuse ro,nosuid,nodev,relatime,user_id=0,group_id=0,default_permissions,allow_other 0 0\n"
+    "cvmfs2 /cvmfs/cms.cern.ch fuse ro,nosuid,nodev,relatime,user_id=0,group_id=0,default_permissions,allow_other 0 0\n"
+    "/dev/sda1 /cvmfs/fake.cern.ch ext4 rw 0 0\n"
+)
+
+
+def _skipunmounted_config(collectd_cvmfs, repos, skipunmounted):
+    config = Mock()
+    config.children = [
+        Mock(key = 'Repo', values = repos),
+        Mock(key = 'Memory', values = ["false"]),
+        Mock(key = 'MountTime', values = ["true"]),
+        Mock(key = 'SkipUnmounted', values = [skipunmounted]),
+    ]
+    with patch('collectd.register_read') as register_mock:
+        collectd_cvmfs.CvmfsProbe().configure(config)
+        return register_mock.call_args[1]['data']
+
+
+def test_configure_skipunmounted_default(collectd_cvmfs):
+    assert collectd_cvmfs.CvmfsProbeConfig().skipunmounted is False
+
+
+@pytest.mark.parametrize("strvalue,boolvalue", [("True", True), ("false", False)])
+def test_configure_skipunmounted(collectd_cvmfs, strvalue, boolvalue):
+    probe_config = _skipunmounted_config(collectd_cvmfs, [], strvalue)
+    assert probe_config.skipunmounted == boolvalue
+
+
+def test_mounted_repos(collectd_cvmfs):
+    with patch('collectd_cvmfs.open', mock_open(read_data=MOCK_PROC_MOUNTS), create=True):
+        mounted = collectd_cvmfs.CvmfsProbe().mounted_repos()
+    assert mounted == {'/cvmfs/atlas.cern.ch', '/cvmfs/cms.cern.ch'}
+
+
+def test_read_skipunmounted_true(collectd_cvmfs):
+    probe_instance = collectd_cvmfs.CvmfsProbe()
+    probe_config = _skipunmounted_config(
+        collectd_cvmfs, ["atlas.cern.ch", "alice.cern.ch", "fake.cern.ch"], "true")
+
+    with patch('collectd_cvmfs.open', mock_open(read_data=MOCK_PROC_MOUNTS), create=True):
+        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime', return_value=MOCK_METRICS_MOUNTTIME) as mt_mock:
+            with patch('collectd.Values') as val_mock:
+                probe_instance.read(probe_config)
+
+    mt_mock.assert_called_once_with('/cvmfs/atlas.cern.ch', probe_config.mounttimeout)
+    dispatch = val_mock.return_value.dispatch
+    dispatch.assert_any_call(type='mountok', values=[1], interval=probe_config.interval)
+    for call in dispatch.call_args_list:
+        assert call[1].get('values') != [0]
+
+
+def test_read_skipunmounted_false_probes_all(collectd_cvmfs):
+    probe_instance = collectd_cvmfs.CvmfsProbe()
+    probe_config = _skipunmounted_config(collectd_cvmfs, ["atlas.cern.ch", "alice.cern.ch"], "false")
+
+    with patch('collectd_cvmfs.CvmfsProbe.mounted_repos') as mounted_mock:
+        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime', return_value=MOCK_METRICS_MOUNTTIME) as mt_mock:
+            with patch('collectd.Values'):
+                probe_instance.read(probe_config)
+
+    mounted_mock.assert_not_called()
+    assert mt_mock.call_count == 2
+
+
+def test_read_skipunmounted_proc_mounts_unreadable(collectd_cvmfs):
+    probe_instance = collectd_cvmfs.CvmfsProbe()
+    probe_config = _skipunmounted_config(collectd_cvmfs, ["atlas.cern.ch"], "true")
+
+    with patch('collectd_cvmfs.CvmfsProbe.mounted_repos', side_effect=IOError('nope')):
+        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime') as mt_mock:
+            with patch('collectd.Values') as val_mock:
+                probe_instance.read(probe_config)
+
+    mt_mock.assert_not_called()
+    val_mock.return_value.dispatch.assert_not_called()
