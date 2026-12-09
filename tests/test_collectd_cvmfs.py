@@ -1,7 +1,7 @@
 import sys
 
 import pytest
-from unittest.mock import MagicMock, Mock, mock_open, patch
+from unittest.mock import ANY, MagicMock, Mock, mock_open, patch
 
 configure_data = [
     (["ams.cern.ch"], ["nioerr"], True, True, 30, 200),
@@ -147,7 +147,7 @@ def test_read_ok(collectd_cvmfs, repos, attributes, memory, mounttime, mounttime
         probe_instance.configure(config)
         probe_config = register_mock.call_args[1]['data']
 
-        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime', return_value=MOCK_METRICS_MOUNTTIME):
+        with patch('collectd_cvmfs.scandir', return_value=[]):
             with patch('xattr.getxattr', return_value=str(MOCK_METRICS_XATTR)):
                 with patch('psutil.Process') as psutil_mock:
                     psutil_mock.return_value.get_memory_info.return_value = Mock(rss=MOCK_METRICS_MEM_RSS, vms=MOCK_METRICS_MEM_VMS)
@@ -156,7 +156,7 @@ def test_read_ok(collectd_cvmfs, repos, attributes, memory, mounttime, mounttime
 
                         collectd_cvmfs.collectd.Values.assert_called_once_with(plugin=collectd_cvmfs.PLUGIN_NAME)
                         if mounttime:
-                            val_mock.return_value.dispatch.assert_any_call(type='mounttime', values=[MOCK_METRICS_MOUNTTIME], interval=probe_config.interval)
+                            val_mock.return_value.dispatch.assert_any_call(type='mounttime', values=[ANY], interval=probe_config.interval)
                             val_mock.return_value.dispatch.assert_any_call(type='mountok', values=[1], interval=probe_config.interval)
                         if memory:
                             psutil_mock.assert_any_call(MOCK_METRICS_XATTR)
@@ -186,7 +186,7 @@ def test_read_mounttime_failed(collectd_cvmfs, repos, attributes, memory, mountt
         probe_instance.configure(config)
         probe_config = register_mock.call_args[1]['data']
 
-        with patch('collectd_cvmfs.CvmfsProbe.safe_scandir', side_effect=Exception('Catacroc!')):
+        with patch('collectd_cvmfs.scandir', side_effect=Exception('Catacroc!')):
             with patch('collectd.Values') as val_mock:
                 probe_instance.read(probe_config)
                 if mounttime:
@@ -200,6 +200,12 @@ MOCK_PROC_MOUNTS = (
     "cvmfs2 /cvmfs/cms.cern.ch fuse ro,nosuid,nodev,relatime,user_id=0,group_id=0,default_permissions,allow_other 0 0\n"
     "/dev/sda1 /cvmfs/fake.cern.ch ext4 rw 0 0\n"
 )
+
+
+def _probe_result(collectd_cvmfs):
+    result = collectd_cvmfs.RepoProbeResult()
+    result.mounttime = MOCK_METRICS_MOUNTTIME
+    return result
 
 
 def _skipunmounted_config(collectd_cvmfs, repos, skipunmounted):
@@ -237,11 +243,11 @@ def test_read_skipunmounted_true(collectd_cvmfs):
         collectd_cvmfs, ["atlas.cern.ch", "alice.cern.ch", "fake.cern.ch"], "true")
 
     with patch('collectd_cvmfs.open', mock_open(read_data=MOCK_PROC_MOUNTS), create=True):
-        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime', return_value=MOCK_METRICS_MOUNTTIME) as mt_mock:
+        with patch('collectd_cvmfs.CvmfsProbe.probe_mountpoint', return_value=_probe_result(collectd_cvmfs)) as mt_mock:
             with patch('collectd.Values') as val_mock:
                 probe_instance.read(probe_config)
 
-    mt_mock.assert_called_once_with('/cvmfs/atlas.cern.ch', probe_config.mounttimeout)
+    mt_mock.assert_called_once_with('/cvmfs/atlas.cern.ch', False, [])
     dispatch = val_mock.return_value.dispatch
     dispatch.assert_any_call(type='mountok', values=[1], interval=probe_config.interval)
     for call in dispatch.call_args_list:
@@ -253,7 +259,7 @@ def test_read_skipunmounted_false_probes_all(collectd_cvmfs):
     probe_config = _skipunmounted_config(collectd_cvmfs, ["atlas.cern.ch", "alice.cern.ch"], "false")
 
     with patch('collectd_cvmfs.CvmfsProbe.mounted_repos') as mounted_mock:
-        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime', return_value=MOCK_METRICS_MOUNTTIME) as mt_mock:
+        with patch('collectd_cvmfs.CvmfsProbe.probe_mountpoint', return_value=_probe_result(collectd_cvmfs)) as mt_mock:
             with patch('collectd.Values'):
                 probe_instance.read(probe_config)
 
@@ -266,9 +272,87 @@ def test_read_skipunmounted_proc_mounts_unreadable(collectd_cvmfs):
     probe_config = _skipunmounted_config(collectd_cvmfs, ["atlas.cern.ch"], "true")
 
     with patch('collectd_cvmfs.CvmfsProbe.mounted_repos', side_effect=IOError('nope')):
-        with patch('collectd_cvmfs.CvmfsProbe.read_mounttime') as mt_mock:
+        with patch('collectd_cvmfs.CvmfsProbe.probe_mountpoint') as mt_mock:
             with patch('collectd.Values') as val_mock:
                 probe_instance.read(probe_config)
 
     mt_mock.assert_not_called()
     val_mock.return_value.dispatch.assert_not_called()
+
+
+def test_run_guarded_does_not_pile_up_on_hung_mount(collectd_cvmfs):
+    import threading
+    release = threading.Event()
+    calls = []
+
+    def hung():
+        calls.append(1)
+        release.wait()
+        return 'done'
+
+    probe_instance = collectd_cvmfs.CvmfsProbe()
+    try:
+        with pytest.raises(Exception, match='timed out'):
+            probe_instance.run_guarded('/cvmfs/stuck.cern.ch', hung, 0.05)
+        # While the first thread is still stuck, no new thread is started.
+        with pytest.raises(Exception, match='still hung'):
+            probe_instance.run_guarded('/cvmfs/stuck.cern.ch', hung, 0.05)
+        assert calls == [1]
+
+        # Other repos are unaffected.
+        assert probe_instance.run_guarded('/cvmfs/other.cern.ch', lambda: 'ok', 1) == 'ok'
+
+        # Once the hung thread finishes, the repo is probed again.
+        release.set()
+        probe_instance._probe_threads['/cvmfs/stuck.cern.ch'].join(1)
+        assert probe_instance.run_guarded('/cvmfs/stuck.cern.ch', hung, 1) == 'done'
+        assert calls == [1, 1]
+    finally:
+        release.set()
+
+
+def test_run_guarded_reraises(collectd_cvmfs):
+    def boom():
+        raise ValueError('boom')
+    with pytest.raises(ValueError, match='boom'):
+        collectd_cvmfs.CvmfsProbe().run_guarded('/cvmfs/x', boom, 1)
+
+
+def test_read_hang_after_scandir_does_not_block_read(collectd_cvmfs):
+    """A mount that hangs on getxattr, after scandir succeeded, must not block
+    collectd's read thread, and must not get a second stuck thread on the next read."""
+    import threading
+    import time
+    release = threading.Event()
+    getxattr_calls = []
+
+    def hung_getxattr(path, name):
+        getxattr_calls.append(name)
+        release.wait()
+        return '1'
+
+    config = Mock()
+    config.children = [
+        Mock(key = 'Repo', values = ["atlas.cern.ch"]),
+        Mock(key = 'Attribute', values = ["nioerr"]),
+        Mock(key = 'MountTimeout', values = ["1"]),
+    ]
+    with patch('collectd.register_read') as register_mock:
+        probe_instance = collectd_cvmfs.CvmfsProbe()
+        probe_instance.configure(config)
+        probe_config = register_mock.call_args[1]['data']
+    probe_config.mounttimeout = 0.05
+
+    try:
+        with patch('collectd_cvmfs.scandir', return_value=[]):
+            with patch('xattr.getxattr', side_effect=hung_getxattr):
+                with patch('collectd.Values') as val_mock:
+                    for _ in range(2):
+                        start = time.time()
+                        probe_instance.read(probe_config)
+                        assert time.time() - start < 1
+                        val_mock.return_value.dispatch.assert_called_with(
+                            type='mountok', values=[0], interval=probe_config.interval)
+                    assert getxattr_calls == ['user.fqrn']
+    finally:
+        release.set()

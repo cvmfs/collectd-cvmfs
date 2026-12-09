@@ -1,4 +1,5 @@
 import collectd
+import functools
 import xattr
 import os
 import psutil
@@ -47,21 +48,57 @@ class CvmfsProbeConfig(object):
         )
 
 
+class RepoProbeResult(object):
+    """Everything read from a repository mountpoint during one probe."""
+    def __init__(self):
+        self.mounttime = None
+        self.pid = None         # int, or the exception raised reading it
+        self.attributes = {}    # name -> float, or the exception raised reading it
+
+
 class CvmfsProbe(object):
+    def __init__(self):
+        # The thread currently probing each mountpoint. All filesystem access
+        # to a mountpoint happens in such a thread, never in collectd's read
+        # thread: on a hung mount the access blocks in the kernel, cannot be
+        # interrupted or killed, and may never return. Starting at most one
+        # thread per mountpoint bounds the damage to one stuck thread per repo.
+        self._probe_threads = {}
+        self._probe_lock = threading.Lock()
+
     def debug(self, msg, verbose=False):
         if verbose:
             collectd.info('{0} plugin: {1}'.format(PLUGIN_NAME, msg))
 
 
-    def safe_scandir(self, directory, timeout):
-        contents = []
-        t = threading.Thread(target=lambda: contents.extend(scandir(directory)))
-        t.daemon = True
-        t.start()
+    def run_guarded(self, key, func, timeout):
+        """Run func() in a thread and return its result, waiting at most timeout seconds.
+
+        Raises if func() raised, if it did not finish in time, or if the
+        previous call with the same key has still not finished.
+        """
+        outcome = {}
+
+        def target():
+            try:
+                outcome['result'] = func()
+            except Exception as e:
+                outcome['error'] = e
+
+        with self._probe_lock:
+            previous = self._probe_threads.get(key)
+            if previous is not None and previous.is_alive():
+                raise Exception("Previous probe of {0} is still hung, not starting another".format(key))
+            t = threading.Thread(target=target, name="cvmfs-probe {0}".format(key))
+            t.daemon = True
+            self._probe_threads[key] = t
+            t.start()
         t.join(timeout)
         if t.is_alive():
-            raise Exception("Scandir timed out after {0} seconds".format(timeout))
-        return contents
+            raise Exception("Probe timed out after {0} seconds".format(timeout))
+        if 'error' in outcome:
+            raise outcome['error']
+        return outcome['result']
 
 
     def mounted_repos(self):
@@ -79,19 +116,38 @@ class CvmfsProbe(object):
         return mountpoints
 
 
-    def read_mounttime(self, repo_mountpoint, timeout):
+    def probe_mountpoint(self, repo_mountpoint, want_pid, attributes):
+        """Read everything needed from the mountpoint. May block forever on a hung mount:
+        only call through run_guarded."""
+        result = RepoProbeResult()
+
         start = time.time()
-        self.safe_scandir(repo_mountpoint, timeout)
-        end = time.time()
+        list(scandir(repo_mountpoint))
+        result.mounttime = time.time() - start
         # Did we really mount it ?
         try:
-          xattr.getxattr(repo_mountpoint, 'user.fqrn') == repo_mountpoint
-          return end - start
-        except:
-          raise Exception("Repository was not mounted correctly")
+            xattr.getxattr(repo_mountpoint, 'user.fqrn')
+        except Exception:
+            raise Exception("Repository was not mounted correctly")
 
-    def read_memory(self, repo_mountpoint):
-        repo_pid = int(xattr.getxattr(repo_mountpoint, 'user.pid'))
+        if want_pid:
+            try:
+                result.pid = int(xattr.getxattr(repo_mountpoint, 'user.pid'))
+            except Exception as e:
+                result.pid = e
+
+        for attribute in attributes:
+            try:
+                result.attributes[attribute] = float(xattr.getxattr(repo_mountpoint, "user.%s" % attribute))
+            except Exception as e:
+                result.attributes[attribute] = e
+
+        return result
+
+
+    def read_memory(self, repo_pid):
+        if isinstance(repo_pid, Exception):
+            raise repo_pid
         process = psutil.Process(repo_pid)
         if callable(getattr(process, "get_memory_info", None)):
             return process.get_memory_info()
@@ -120,9 +176,12 @@ class CvmfsProbe(object):
                 continue
 
             try:
-                mounttime = self.read_mounttime(repo_mountpoint, config.mounttimeout)
+                probed = self.run_guarded(
+                    repo_mountpoint,
+                    functools.partial(self.probe_mountpoint, repo_mountpoint, config.memory, list(config.attributes)),
+                    config.mounttimeout)
                 if config.mounttime:
-                    val.dispatch(type='mounttime', values=[mounttime], interval=config.interval)
+                    val.dispatch(type='mounttime', values=[probed.mounttime], interval=config.interval)
                     val.dispatch(type='mountok', values=[1], interval=config.interval)
             except Exception as e:
                 collectd.warning('cvmfs: failed to get MountTime for repo %s: %s' % (repo, e))
@@ -131,7 +190,7 @@ class CvmfsProbe(object):
 
             if config.memory:
                 try:
-                    repo_mem = self.read_memory(repo_mountpoint)
+                    repo_mem = self.read_memory(probed.pid)
                     val.dispatch(type='memory', type_instance='rss', values=[repo_mem.rss], interval=config.interval)
                     val.dispatch(type='memory', type_instance='vms', values=[repo_mem.vms], interval=config.interval)
                 except Exception:
@@ -141,11 +200,11 @@ class CvmfsProbe(object):
                     continue
 
             for attribute in config.attributes:
-                attribute_name = "user.%s" % attribute
-                try:
-                    val.dispatch(type=attribute, values=[float(xattr.getxattr(repo_mountpoint, attribute_name))], interval=config.interval)
-                except Exception:
-                    collectd.warning('cvmfs: failed to inspect attribute "%s" in  repo "%s"' % (attribute_name, repo_mountpoint))
+                value = probed.attributes[attribute]
+                if isinstance(value, Exception):
+                    collectd.warning('cvmfs: failed to inspect attribute "user.%s" in  repo "%s"' % (attribute, repo_mountpoint))
+                else:
+                    val.dispatch(type=attribute, values=[value], interval=config.interval)
 
 
     def str2bool(self, boolstr):

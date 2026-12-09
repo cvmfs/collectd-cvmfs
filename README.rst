@@ -26,7 +26,7 @@ Example::
 * ``TypesDB``: types used by the plugin and shipped with the package.
 * ``Repo``: cvmfs repository to monitor.
 * ``MountTime``: boolean value to specify whether mount time should be reported or not.
-* ``MountTimeout``: timeout in seconds while trying to mount the repositories.
+* ``MountTimeout``: timeout in seconds for probing a repository (mounting it and reading its attributes).
 * ``Memory``: boolean value to specify whether the memory footprint should be reported or not.
 * ``Attribute``: attribute to monitor on the given repositories. You can get the list from of valid attributes from the type db in ``resources/collectd_cvmfs.db``.
 * ``Interval``: interval in seconds to probe the CVMFS repositories.
