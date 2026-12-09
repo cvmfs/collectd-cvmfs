@@ -18,6 +18,7 @@ Example::
         Attribute ndownload nioerr
         Attribute usedfd
         Verbose False
+        SkipUnmounted False
         Interval "300"
       </Module>
     </Plugin>
@@ -30,6 +31,7 @@ Example::
 * ``Attribute``: attribute to monitor on the given repositories. You can get the list from of valid attributes from the type db in ``resources/collectd_cvmfs.db``.
 * ``Interval``: interval in seconds to probe the CVMFS repositories.
 * ``Verbose``: boolean value to produce logs more verbosed in collectd. It is false by default.
+* ``SkipUnmounted``: boolean value to skip repositories that are not already mounted (and produce no metrics at all). It is false by default.
 
 The plugin allows multiple instances for different configurations. This allows probing different repos at different intervals or probing different attributes depending on the repository.
 
